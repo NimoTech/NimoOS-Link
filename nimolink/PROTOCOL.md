@@ -52,10 +52,10 @@ not travel to another host.
   "subnet": "100.91.200.0/24",
   "port": 51900,
   "endpoints": ["192.168.1.118:51900"],
-  "remote_url": "https://k7f3x2ab2m.relay-test.nimotech.ai",
+  "remote_url": "https://k7f3x2ab2m.mynimo.link",
   "keepalive": 25,
   "mtu": 1280,
-  "stun_server": "link.relay-test.nimotech.ai:3478"}}
+  "stun_server": "link.mynimo.link:3478"}}
 ```
 
 4. Check the answer before using it. `device_id` must be a positive
@@ -218,13 +218,31 @@ punch); the client answers them the same way, which also opens its own NAT.
    follows from the same port.
 6. Nothing answered in 10 s: retry after 10 s, doubling up to 5 minutes.
 
+The first round starts at once, side by side with the dial of the relay
+fallback (§8); only a client that may be at home first gives pairing's
+endpoint a second to shake hands (§8).
+
 Afterwards the client runs steps 1–5 again every 5 minutes, when this
-machine's addresses change (checked every 5 s), and when the current path
-looks dead: no handshake for 120 s + keepalive + 15 s (160 s with the default
-25 s keepalive). It moves to a new path only when the current one stopped
-answering, or when the new one is better (home before internet). After an
-address change the current path counts as alive only if it answered in that
-round. These later rounds may call connect over the tunnel itself.
+machine's addresses change (checked every 5 s; a change found so is handled
+like one the app reports: WireGuard reopens its socket, the relay is dialed
+again), and when the current path looks dead (looked at every second): a
+path over the internet (`ipv6`, `stun`) after 25 s without a packet in —
+the NAS sends it a keepalive every 10 s, see below — and any direct path
+after 120 s + keepalive + 15 s without a handshake (160 s with the default
+25 s keepalive; `lan` and `endpoint` paths get no keepalive from the NAS,
+and leaving home is noticed as an address change first). A path just chosen
+counts from the moment it was chosen. It moves to a new path only when the
+current one stopped answering, or when the new one is better (home before
+internet). After an address change the current path counts as alive only if
+it answered in that round. These later rounds may call connect over the
+tunnel itself.
+
+Every switch to another path, direct or the relay, adds the NAS to WireGuard
+as a new peer (§8), which shakes hands at once. The tunnel counts as ready
+once the current path has had a handshake since it was chosen, or, after an
+address change, when it answered that round's checks and stays; it stops
+being ready on an address change (until one of these again) and when its
+path looks dead.
 
 A home NAT may forget an idle UDP mapping within seconds (the test NAS's:
 15–20 s), and may count only packets sent from inside as use. Keep the steps
@@ -271,25 +289,35 @@ the fallback without a local proxy.
   time in §7, or, after an address change, no answer in that round), the
   client opens a fallback connection and points WireGuard at the relay
   endpoint first (usable within about a second), and looks for a direct path
-  as in §7. When starting from pairing's endpoint it first gives that
-  endpoint 5 s to complete a handshake: at home it does, and the relay is
-  not used. Without a handshake after 1 s it already dials the fallback
-  connection meanwhile, so that away from home the relay is ready when the
-  5 s are up; a connection dialed when the endpoint then answers after all
-  is closed unused.
+  as in §7. At the start the client first asks whether it may be at home:
+  one of its networks (an address with a known prefix, not a /32 or /128)
+  holds one of pairing's endpoints or the address pairing was done with.
+  If so, pairing's endpoint gets 1 s to complete a handshake: at home it
+  does, and the relay is not used. Otherwise, or without that handshake,
+  the client dials the fallback connection and runs its first round (§7)
+  at the same time: the relay is usable within about a second, and a
+  direct path the round finds replaces it — or, found first, makes it
+  unneeded, and the connection is closed unused. A wrong guess costs
+  little: another network with the same addresses waits a second longer; a
+  home whose NAS is on another network uses the relay until the round
+  picks `lan`.
 - WireGuard starts a handshake at most every 5 s per peer, and the last one
   has usually just gone to the dead path; merely changing the endpoint then
-  waits for the next retry (in the run in §10, 4 s). So when moving onto the
-  relay the client removes the NAS peer and adds it again in one
-  configuration call (`remove=true`, then the same `public_key` with the
-  relay endpoint, keepalive and allowed IPs): a new peer has no handshake
-  history and, its keepalive switched on, shakes hands at once. The old
-  session is lost, which costs nothing since its path is dead.
+  waits for the next retry (in the run in §10, 4 s). So on every switch —
+  onto the relay, and onto a direct path too — the client removes the NAS
+  peer and adds it again in one configuration call (`remove=true`, then the
+  same `public_key` with the new endpoint, keepalive and allowed IPs): a new
+  peer has no handshake history and, its keepalive switched on, shakes hands
+  at once, which also marks when the new path is ready (§7). The old session
+  is lost: when its path is dead that costs nothing; when a better path
+  replaces a working one, a packet or two in flight are lost and TCP sends
+  them again.
 - The relay ranks after every direct path: one that answers replaces it.
   From then on packets that still arrive over the fallback connection are
   dropped (they would make WireGuard roam back), and the connection is closed
   30 s later; if the direct path dies before that, the client goes back to
-  it.
+  it. Should the NAS close it first, that is no failure: the relay shows
+  unused, and the client dials a new one when it needs one, without a wait.
 - A lost fallback connection while on the relay is reopened after 1 s,
   doubling up to 30 s. Status `1` ends `up` like connect's 401. A NAS without
   the fallback is not asked again for an hour.
@@ -311,8 +339,8 @@ the fallback without a local proxy.
 | relay | handshake refused with `no_application_protocol`, or another protocol negotiated | older NAS: no relay for an hour |
 | relay | status `1` | as connect's `401` |
 | relay | status `2`, any other dial or handshake failure (timeout, reset, certificate), connection lost | reopen: 1 s, doubling to 30 s |
-| tunnel | at start: no handshake on pairing's endpoint within 5 s (the fallback is dialed from 1 s on) | use the relay (§8) while looking (§7) |
-| tunnel | later: no handshake for 120 s + keepalive + 15 s (160 s by default) | the path is dead: relay, and look again (§7) |
+| tunnel | at start: maybe at home and no handshake on pairing's endpoint within 1 s; or away from home | dial the relay (§8) and look (§7) at the same time |
+| tunnel | later: over the internet (`ipv6`, `stun`) no packet in for 25 s; any direct path no handshake for 120 s + keepalive + 15 s (160 s by default) | the path is dead: relay, and look again (§7) |
 
 ## 10. Real runs (`nimolink --trace up`)
 
@@ -355,20 +383,21 @@ Pairing:
 > POST /v1/gateway/direct/pair
 > {"name":"e2e-netns","platform":"linux","public_key":"h3+JGyGxEMf7n79w60b/d/KpOjBLMwYBDDWmjpbt1Ug="}
 < 200
-< {"data":{"client_address":"100.91.200.2","device_id":31,"device_token":"<hidden>","endpoints":["192.168.1.118:51900","10.199.0.1:51900"],"keepalive":25,"mtu":1280,"nas_address":"100.91.200.1","nas_public_key":"19HFkGHISHGYszxevfABq7d8R5v66VLu3OcJTG1q5Hs=","port":51900,"remote_url":"https://k7f3x2ab2m.relay-test.nimotech.ai","stun_server":"link.relay-test.nimotech.ai:3478","subnet":"100.91.200.0/24"},"message":"ok","success":200}
+< {"data":{"client_address":"100.91.200.2","device_id":31,"device_token":"<hidden>","endpoints":["192.168.1.118:51900","10.199.0.1:51900"],"keepalive":25,"mtu":1280,"nas_address":"100.91.200.1","nas_public_key":"19HFkGHISHGYszxevfABq7d8R5v66VLu3OcJTG1q5Hs=","port":51900,"remote_url":"https://k7f3x2ab2m.mynimo.link","stun_server":"link.mynimo.link:3478","subnet":"100.91.200.0/24"},"message":"ok","success":200}
 paired: this device is 100.91.200.2 on the NAS's network 100.91.200.0/24. Run `nimolink up` to connect.
 ```
 
-`up` with no UDP: the pairing endpoint gets its 5 s, then the relay carries
-the tunnel (0:07), and the first handshake completes at WireGuard's next
-retry (0:11). Connect still runs every round, through the remote address;
-its checks cannot answer without UDP:
+`up` with no UDP: the pairing endpoint gets its 5 s (this run predates the
+start in §8; today it gets 1 s, and the relay is dialed alongside the first
+round), then the relay carries the tunnel (0:07), and the first handshake
+completes at WireGuard's next retry (0:11). Connect still runs every round,
+through the remote address; its checks cannot answer without UDP:
 
 ```
 tunnel up: this device is 100.91.200.2, the NAS is 100.91.200.1 (via 10.199.0.1:51900)
-fallback: dialing k7f3x2ab2m.relay-test.nimotech.ai:443
+fallback: dialing k7f3x2ab2m.mynimo.link:443
 fallback: status 0
-path: relay k7f3x2ab2m.relay-test.nimotech.ai
+path: relay k7f3x2ab2m.mynimo.link
 connected: open http://100.91.200.1/
 > POST /v1/gateway/direct/connect
 > {"candidates":[{"addr":"10.199.0.2:51226","type":"lan"}]}
@@ -395,7 +424,7 @@ still open from before (no new dial):
 ```
 checks: offered [{lan 10.199.0.2:51226}], NAS […] -> {Type: Addr:} no address of the NAS answered
 no direct path yet (no address answered: no address of the NAS answered); trying again in 10s
-path: relay k7f3x2ab2m.relay-test.nimotech.ai
+path: relay k7f3x2ab2m.mynimo.link
 ```
 
 The device removed (as from the panel's device list): the NAS closes the relay connection, the

@@ -1,8 +1,7 @@
 package main
 
 import (
-	"bytes"
-	"encoding/base64"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,16 +9,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
-	"github.com/NimoTech/NimoOS-Link/nimolink/direct"
+	"github.com/NimoTech/NimoOS-Link/nimolink/engine"
 )
 
-// API talks to the NAS's panel address.
-type API struct {
-	Base  string
-	HTTP  *http.Client
-	Trace io.Writer // nil: quiet
+// API talks to the NAS's panel address: sign-in, pairing and removing a
+// device. Requests go through engine.API, which hides credentials in a trace
+// and refuses redirects.
+type API struct{ engine.API }
+
+func newAPI(base string, trace io.Writer) *API {
+	return &API{engine.API{Base: base, HTTP: engine.NewHTTPClient(), Trace: trace}}
 }
 
 // PairResult mirrors the answer of POST /v1/gateway/direct/pair.
@@ -36,16 +36,6 @@ type PairResult struct {
 	Keepalive     int      `json:"keepalive"`
 	MTU           int      `json:"mtu"`
 	STUNServer    string   `json:"stun_server"`
-}
-
-// newHTTPClient returns the client used against the NAS. It never follows a
-// redirect: the NAS answers its own address, and a redirect would send the
-// credentials somewhere else.
-func newHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout:       15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
 }
 
 // normalizeBase accepts "192.168.1.118", "host:port" or an http(s) URL
@@ -68,50 +58,6 @@ func normalizeBase(s string) (string, error) {
 	return u.Scheme + "://" + u.Host, nil
 }
 
-// secretFields never appear in a trace.
-var secretFields = map[string]bool{"password": true, "access_token": true, "refresh_token": true, "device_token": true, "token": true, "challenge": true, "check_key": true}
-
-func redact(v interface{}) interface{} {
-	switch x := v.(type) {
-	case map[string]interface{}:
-		out := map[string]interface{}{}
-		for k, val := range x {
-			if secretFields[k] {
-				if _, isMap := val.(map[string]interface{}); !isMap {
-					out[k] = "<hidden>"
-					continue
-				}
-			}
-			out[k] = redact(val)
-		}
-		return out
-	case []interface{}:
-		for i := range x {
-			x[i] = redact(x[i])
-		}
-	}
-	return v
-}
-
-func (a *API) trace(format string, args ...interface{}) {
-	if a.Trace != nil {
-		fmt.Fprintf(a.Trace, format+"\n", args...)
-	}
-}
-
-func (a *API) traceJSON(prefix string, raw []byte) {
-	if a.Trace == nil {
-		return
-	}
-	var v interface{}
-	if json.Unmarshal(raw, &v) != nil {
-		a.trace("%s <%d bytes, not JSON>", prefix, len(raw))
-		return
-	}
-	b, _ := json.Marshal(redact(v))
-	a.trace("%s %s", prefix, b)
-}
-
 func (a *API) post(path, authorization string, body interface{}) (int, []byte, error) {
 	return a.do(http.MethodPost, path, authorization, body)
 }
@@ -121,44 +67,7 @@ func (a *API) do(method, path, authorization string, body interface{}) (int, []b
 	if authorization != "" {
 		hdr = map[string]string{"Authorization": authorization}
 	}
-	return a.doWith(method, path, hdr, body)
-}
-
-// doWith sends a request with extra headers (never traced: they carry credentials).
-func (a *API) doWith(method, path string, hdr map[string]string, body interface{}) (int, []byte, error) {
-	var raw []byte
-	var rd io.Reader
-	if body != nil {
-		raw, _ = json.Marshal(body)
-		rd = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequest(method, a.Base+path, rd)
-	if err != nil {
-		return 0, nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
-	a.trace("> %s %s", method, path)
-	if body != nil {
-		a.traceJSON(">", raw)
-	}
-	resp, err := a.HTTP.Do(req)
-	if err != nil {
-		a.trace("< %v", err)
-		return 0, nil, fmt.Errorf("cannot reach the NAS at %s: %v", a.Base, err)
-	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	a.trace("< %d", resp.StatusCode)
-	a.traceJSON("<", out)
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return resp.StatusCode, out, fmt.Errorf("the NAS at %s answered with a redirect (HTTP %d); give its own address (an IP address, or http://host)", a.Base, resp.StatusCode)
-	}
-	return resp.StatusCode, out, nil
+	return a.Do(context.Background(), method, path, hdr, body)
 }
 
 // Login signs in with the account's password and returns an access token.
@@ -220,7 +129,7 @@ func (a *API) Pair(token, pub, name, platform string) (PairResult, error) {
 		}
 		return PairResult{}, fmt.Errorf("pairing failed: %s (HTTP %d)", out.Message, status)
 	}
-	// Whether the rest is usable is for validatePairing, in savePairing: a
+	// Whether the rest is usable is for engine.ValidatePairing, in savePairing: a
 	// device the NAS registered must be removed again when it is not.
 	r := out.Data
 	if r.DeviceID <= 0 {
@@ -242,72 +151,8 @@ func (a *API) RevokeDevice(token string, id int) error {
 	return nil
 }
 
-var (
-	ErrNoConnect     = errors.New("this NAS does not offer direct connections from outside yet (older NimoOS)")
-	ErrDirectOff     = errors.New("remote access or direct connection is off on the NAS")
-	ErrDeviceRemoved = errors.New("this device was removed from the NAS: pair it again at home")
-)
-
-type ConnectResult struct {
-	Session      string             `json:"session"`
-	CheckKey     string             `json:"check_key"`
-	ExpiresIn    int                `json:"expires_in"`
-	NASPublicKey string             `json:"nas_public_key"`
-	Candidates   []direct.Candidate `json:"candidates"`
-}
-
-// Connect asks the NAS (through its remote address) for a session and its
-// addresses, offering ours. The device credential goes in X-NimoLink-Device.
-func (a *API) Connect(deviceToken string, cands []direct.Candidate) (ConnectResult, error) {
-	if cands == nil {
-		cands = []direct.Candidate{}
-	}
-	status, body, err := a.doWith(http.MethodPost, "/v1/gateway/direct/connect",
-		map[string]string{"X-NimoLink-Device": deviceToken}, map[string]interface{}{"candidates": cands})
-	if err != nil {
-		return ConnectResult{}, err
-	}
-	var env struct {
-		Message string        `json:"message"`
-		Data    ConnectResult `json:"data"`
-	}
-	jsonErr := json.Unmarshal(body, &env)
-	switch {
-	case status == http.StatusOK && jsonErr == nil:
-		return env.Data, nil
-	case status == http.StatusNotFound && env.Message == "DIRECT_OFF":
-		return ConnectResult{}, ErrDirectOff
-	case status == http.StatusNotFound:
-		return ConnectResult{}, ErrNoConnect
-	// an older NAS: its gate does not know the device header
-	case status == http.StatusForbidden && env.Message == "REMOTE_AUTH_REQUIRED":
-		return ConnectResult{}, ErrNoConnect
-	// the gate (CLIENT_INVALID) or the handler (TOKEN_INVALID): removed
-	case status == http.StatusUnauthorized:
-		return ConnectResult{}, ErrDeviceRemoved
-	}
-	return ConnectResult{}, fmt.Errorf("connect: the NAS answered HTTP %d %s", status, env.Message)
-}
-
 // connectAPI talks to the NAS through its remote address.
-func connectAPI(c Config, trace io.Writer) *API {
-	// newHTTPClient refuses redirects: the device credential never follows one.
-	return &API{Base: strings.TrimRight(c.RemoteURL, "/"), HTTP: newHTTPClient(), Trace: trace}
-}
-
-// openSession calls connect and accepts the answer only from the paired NAS
-// (its key) with a usable check key, which it returns decoded.
-func openSession(api *API, c Config, cands []direct.Candidate) (ConnectResult, []byte, error) {
-	res, err := api.Connect(c.DeviceToken, cands)
-	if err != nil {
-		return ConnectResult{}, nil, err
-	}
-	if err := checkNASKey(c.NASPublicKey, res.NASPublicKey); err != nil {
-		return ConnectResult{}, nil, err
-	}
-	key, err := base64.RawURLEncoding.DecodeString(res.CheckKey)
-	if err != nil || len(key) == 0 {
-		return ConnectResult{}, nil, errors.New("connect: unusable check key")
-	}
-	return res, key, nil
+func connectAPI(c Config, trace io.Writer) *engine.API {
+	// NewHTTPClient refuses redirects: the device credential never follows one.
+	return &engine.API{Base: strings.TrimRight(c.RemoteURL, "/"), HTTP: engine.NewHTTPClient(), Trace: trace}
 }

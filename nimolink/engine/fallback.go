@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	"github.com/NimoTech/NimoOS-Link/protocol"
 )
 
-// The relay fallback (PROTOCOL.md §6): when no direct path answers, WireGuard
+// The relay fallback (PROTOCOL.md §8): when no direct path answers, WireGuard
 // travels in frames over TLS to the NAS's remote address, through the relay.
 
 var (
@@ -33,12 +33,12 @@ const (
 	relayUnsupportedWait = time.Hour
 )
 
-// fallbackRoots: the CAs the NAS's certificate must chain to; nil is the
-// system's. Tests replace it.
-var fallbackRoots *x509.CertPool
+// DialFunc opens a connection, as net.Dialer.DialContext does. The phone
+// library's protects its socket before connecting.
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// fallbackConn is an open fallback connection the NAS accepted.
-type fallbackConn struct {
+// FallbackConn is an open fallback connection the NAS accepted.
+type FallbackConn struct {
 	host   string // the remote address's host, for status
 	opened time.Time
 	c      *tls.Conn
@@ -59,10 +59,12 @@ func fallbackAddr(remote string) (host, addr string, err error) {
 	return u.Hostname(), net.JoinHostPort(u.Hostname(), port), nil
 }
 
-// dialFallback opens the fallback connection and presents the device
-// credential. Status 1 is ErrDeviceRemoved; a NAS that does not speak the
-// protocol is errFallbackUnsupported.
-func dialFallback(ctx context.Context, c Config, trace io.Writer) (*fallbackConn, error) {
+// DialFallback opens the fallback connection through dial (nil: a plain
+// net.Dialer) and presents the device credential. The NAS's certificate must
+// chain to roots (nil: the system's). Status 1 is a *RepairError
+// (RELAY_STATUS_1); a NAS that does not speak the protocol is
+// errFallbackUnsupported.
+func DialFallback(ctx context.Context, c Config, dial DialFunc, roots *x509.CertPool, trace io.Writer) (*FallbackConn, error) {
 	host, addr, err := fallbackAddr(c.RemoteURL)
 	if err != nil {
 		return nil, err
@@ -70,23 +72,30 @@ func dialFallback(ctx context.Context, c Config, trace io.Writer) (*fallbackConn
 	if trace != nil {
 		fmt.Fprintf(trace, "fallback: dialing %s\n", addr)
 	}
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
 	ctx, cancel := context.WithTimeout(ctx, fallbackTimeout)
 	defer cancel()
-	d := tls.Dialer{Config: &tls.Config{
+	// What tls.Dialer does, with the connection from dial.
+	raw, err := dial(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("fallback: %w", err)
+	}
+	tc := tls.Client(raw, &tls.Config{
 		ServerName: host,
 		NextProtos: []string{protocol.FallbackALPN},
 		MinVersion: tls.VersionTLS12,
-		RootCAs:    fallbackRoots,
-	}}
-	nc, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
+		RootCAs:    roots,
+	})
+	if err := tc.HandshakeContext(ctx); err != nil {
+		raw.Close()
 		// An older NAS refuses the protocol in the handshake.
 		if strings.Contains(err.Error(), "no application protocol") {
 			return nil, errFallbackUnsupported
 		}
-		return nil, fmt.Errorf("fallback: %v", err)
+		return nil, fmt.Errorf("fallback: %w", err)
 	}
-	tc := nc.(*tls.Conn)
 	if tc.ConnectionState().NegotiatedProtocol != protocol.FallbackALPN {
 		tc.Close()
 		return nil, errFallbackUnsupported
@@ -94,7 +103,11 @@ func dialFallback(ctx context.Context, c Config, trace io.Writer) (*fallbackConn
 	if dl, ok := ctx.Deadline(); ok {
 		_ = tc.SetDeadline(dl)
 	}
-	if err := protocol.WriteFrame(tc, []byte(c.DeviceToken)); err != nil {
+	// The frames do not watch ctx: when it ends early (a network change),
+	// the deadline moves to now.
+	unwatch := context.AfterFunc(ctx, func() { _ = tc.SetDeadline(time.Now()) })
+	defer unwatch()
+	if err := protocol.WriteFrame(tc, []byte(c.DeviceToken.Reveal())); err != nil {
 		tc.Close()
 		return nil, fmt.Errorf("fallback: %v", err)
 	}
@@ -113,7 +126,7 @@ func dialFallback(ctx context.Context, c Config, trace io.Writer) (*fallbackConn
 	case protocol.FallbackOK:
 	case protocol.FallbackInvalid:
 		tc.Close()
-		return nil, ErrDeviceRemoved
+		return nil, &RepairError{Code: "RELAY_STATUS_1"}
 	case protocol.FallbackUnavailable:
 		tc.Close()
 		return nil, errFallbackUnavailable
@@ -121,13 +134,17 @@ func dialFallback(ctx context.Context, c Config, trace io.Writer) (*fallbackConn
 		tc.Close()
 		return nil, fmt.Errorf("fallback: unknown status %d", st[0])
 	}
+	if !unwatch() { // ctx ended just now: the deadline may be passing already
+		tc.Close()
+		return nil, fmt.Errorf("fallback: %v", ctx.Err())
+	}
 	_ = tc.SetDeadline(time.Time{})
-	return &fallbackConn{host: host, opened: time.Now(), c: tc}, nil
+	return &FallbackConn{host: host, opened: time.Now(), c: tc}, nil
 }
 
 // Write sends frames the Bind built; the Bind may call it from several
 // goroutines.
-func (f *fallbackConn) Write(p []byte) (int, error) {
+func (f *FallbackConn) Write(p []byte) (int, error) {
 	f.wmu.Lock()
 	defer f.wmu.Unlock()
 	_ = f.c.SetWriteDeadline(time.Now().Add(fallbackWriteTimeout))
@@ -135,7 +152,7 @@ func (f *fallbackConn) Write(p []byte) (int, error) {
 }
 
 // Run hands every frame to WireGuard until the connection fails or is closed.
-func (f *fallbackConn) Run(to interface{ DeliverRelay([]byte) }) error {
+func (f *FallbackConn) Run(to interface{ DeliverRelay([]byte) }) error {
 	buf := make([]byte, protocol.MaxFrame)
 	for {
 		p, err := protocol.ReadFrame(f.c, buf)
@@ -146,77 +163,14 @@ func (f *fallbackConn) Run(to interface{ DeliverRelay([]byte) }) error {
 	}
 }
 
-func (f *fallbackConn) Close() error { return f.c.Close() }
+func (f *FallbackConn) Close() error { return f.c.Close() }
 
-// relayState is what connectLoop knows about the fallback.
+// relayState is what the path loop knows about the fallback.
 type relayState struct {
-	conn    *fallbackConn // open, or nil
+	conn    *FallbackConn // open, or nil
 	left    time.Time     // when the tunnel moved from it to a direct path; zero while on it
 	next    time.Time     // no new connection before this (backoff, or an older NAS)
 	backoff time.Duration
-}
-
-// earlyRelay is the result of a relay dial made during the start's grace.
-type earlyRelay[C any] struct {
-	conn C
-	err  error
-}
-
-// awaitPairing gives the pairing endpoint up to grace to shake hands (at home
-// it does, and there the relay is not wanted). Once dialAfter has passed
-// without a handshake it already dials the relay, so that a client away from
-// home has it ready when the grace ends instead of starting then. home: the
-// endpoint answered; a connection dialed meanwhile is closed. Otherwise early
-// is that dial's result (waited for), or nil when none was started or ctx
-// ended. A nil dial never dials (-path=direct).
-func awaitPairing[C interface{ Close() error }](ctx context.Context, grace, dialAfter, poll time.Duration,
-	fresh func() bool, dial func(context.Context) (C, error)) (home bool, early *earlyRelay[C]) {
-	start := time.Now()
-	var ch chan earlyRelay[C]
-	discard := func() {
-		if ch != nil {
-			go func() {
-				if r := <-ch; r.err == nil {
-					r.conn.Close()
-				}
-			}()
-		}
-	}
-	for time.Since(start) < grace {
-		if fresh() {
-			discard()
-			return true, nil
-		}
-		if ch == nil && dial != nil && time.Since(start) >= dialAfter {
-			ch = make(chan earlyRelay[C], 1)
-			go func() {
-				c, err := dial(ctx)
-				ch <- earlyRelay[C]{c, err}
-			}()
-		}
-		select {
-		case <-ctx.Done():
-			discard()
-			return false, nil
-		case <-time.After(poll):
-		}
-	}
-	if ch == nil {
-		return false, nil
-	}
-	select {
-	case r := <-ch:
-		if fresh() { // it answered while the relay was still being dialed
-			if r.err == nil {
-				r.conn.Close()
-			}
-			return true, nil
-		}
-		return false, &r
-	case <-ctx.Done():
-		discard()
-		return false, nil
-	}
 }
 
 // relayDue: open a fallback connection now? Only when the current path does
@@ -228,6 +182,22 @@ func relayDue(now time.Time, s relayState, curAlive bool) bool {
 // relayCloseDue: close the connection kept after moving to a direct path?
 func relayCloseDue(now time.Time, s relayState, onRelay bool) bool {
 	return s.conn != nil && !onRelay && !s.left.IsZero() && now.Sub(s.left) >= relayKeep
+}
+
+// lost: the open connection ended, at now; opened is when it was. onRelay:
+// it carried the tunnel. It returns what State.Relay shows. One that ends
+// after the tunnel left it (the NAS may close it then) is no failure: the
+// relay is unused, and the next connection is dialed as soon as it is due.
+func (s *relayState) lost(now, opened time.Time, onRelay bool) string {
+	s.conn = nil
+	if !onRelay {
+		return RelayNone
+	}
+	if now.Sub(opened) >= relayKeep {
+		s.backoff = 0 // it worked for a while: start again at 1 s
+	}
+	s.failed(now)
+	return RelayFailed
 }
 
 // failed sets the next attempt after a failed or lost connection: 1 s,

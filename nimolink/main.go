@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/term"
+
+	"github.com/NimoTech/NimoOS-Link/nimolink/engine"
 )
 
 const usage = `nimolink — reference client for NimoLink direct connections
@@ -104,12 +106,12 @@ func cmdPair(args []string, trace io.Writer) error {
 	if err != nil {
 		return err
 	}
-	api := &API{Base: base, HTTP: newHTTPClient(), Trace: trace}
+	api := newAPI(base, trace)
 	token, err := api.Login(*user, pass)
 	if err != nil {
 		return err
 	}
-	priv, pub, err := newKeyPair()
+	priv, pub, err := engine.NewKeyPair()
 	if err != nil {
 		return err
 	}
@@ -140,7 +142,7 @@ func cmdPair(args []string, trace io.Writer) error {
 // list (the private key is lost), so it is removed again with the access token
 // still in hand.
 func savePairing(api *API, token string, c Config) error {
-	err := validatePairing(c)
+	err := engine.ValidatePairing(c.engine())
 	if err == nil {
 		err = c.save()
 	}
@@ -177,7 +179,7 @@ func cmdUp(args []string, trace io.Writer) error {
 	default:
 		// No usable pairing endpoint is fine when the NAS has a remote
 		// address: connect finds the way.
-		if ep, forced, err = initialEndpoint(c, *endpoint, udpResolves); err != nil {
+		if ep, forced, err = engine.InitialEndpoint(c.engine(), *endpoint, udpResolves); err != nil {
 			return err
 		}
 	}

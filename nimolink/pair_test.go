@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/NimoTech/NimoOS-Link/nimolink/engine"
 )
 
 // pairNAS is a fake NAS that signs in, pairs and revokes, and records what it saw.
@@ -76,7 +78,7 @@ func oldPairing(t *testing.T, nasPub string) Config {
 
 func TestPairRefusesWhenPaired(t *testing.T) {
 	pairSetup(t)
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	old := oldPairing(t, nasPub)
 	n := newPairNAS(t, nasPub)
 	err := cmdPair([]string{n.srv.URL, "-user", "alice"}, nil)
@@ -98,7 +100,7 @@ func TestPairRefusesWhenPaired(t *testing.T) {
 
 func TestPairReplaceRevokesOldAfterSave(t *testing.T) {
 	warn := pairSetup(t)
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	oldPairing(t, nasPub)
 	n := newPairNAS(t, nasPub)
 	if err := cmdPair([]string{n.srv.URL, "-user", "alice", "-replace"}, nil); err != nil {
@@ -117,8 +119,8 @@ func TestPairReplaceRevokesOldAfterSave(t *testing.T) {
 
 func TestPairReplaceKeepsOtherNASDevice(t *testing.T) {
 	pairSetup(t)
-	_, oldPub, _ := newKeyPair()
-	_, newPub, _ := newKeyPair()
+	_, oldPub, _ := engine.NewKeyPair()
+	_, newPub, _ := engine.NewKeyPair()
 	oldPairing(t, oldPub)
 	n := newPairNAS(t, newPub)
 	if err := cmdPair([]string{n.srv.URL, "-user", "alice", "-replace"}, nil); err != nil {
@@ -134,7 +136,7 @@ func TestPairReplaceKeepsOtherNASDevice(t *testing.T) {
 
 func TestPairReplaceOldRevokeFailureWarns(t *testing.T) {
 	warn := pairSetup(t)
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	oldPairing(t, nasPub)
 	n := newPairNAS(t, nasPub)
 	n.revokeSt = http.StatusInternalServerError
@@ -155,7 +157,7 @@ func TestPairReplaceOldRevokeFailureWarns(t *testing.T) {
 
 func TestPairReplaceSaveFailureKeepsOld(t *testing.T) {
 	pairSetup(t)
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	old := oldPairing(t, nasPub)
 	n := newPairNAS(t, nasPub)
 	n.clientAddr = "x" // the new pairing cannot be validated, so it cannot be saved
@@ -174,7 +176,7 @@ func TestPairReplaceSaveFailureKeepsOld(t *testing.T) {
 func TestPairRefusesWhileUp(t *testing.T) {
 	pairSetup(t)
 	tunnelRunning = func() bool { return true }
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	oldPairing(t, nasPub)
 	n := newPairNAS(t, nasPub)
 	for _, args := range [][]string{{n.srv.URL, "-user", "alice"}, {n.srv.URL, "-user", "alice", "-replace"}} {
@@ -194,7 +196,7 @@ func TestPairIgnoresUnusableConfig(t *testing.T) {
 			pairSetup(t)
 			dir, _ := configDirE()
 			_ = os.WriteFile(dir+"/config.json", []byte(content), 0o600)
-			_, nasPub, _ := newKeyPair()
+			_, nasPub, _ := engine.NewKeyPair()
 			n := newPairNAS(t, nasPub)
 			if err := cmdPair([]string{n.srv.URL, "-user", "alice"}, nil); err != nil {
 				t.Fatal(err)
@@ -213,7 +215,7 @@ func TestPairUntrustedConfigDirStillRefuses(t *testing.T) {
 	pairSetup(t)
 	dir, _ := configDirE()
 	_ = os.Chmod(dir, 0o755)
-	_, nasPub, _ := newKeyPair()
+	_, nasPub, _ := engine.NewKeyPair()
 	n := newPairNAS(t, nasPub)
 	if err := cmdPair([]string{n.srv.URL, "-user", "alice", "-replace"}, nil); err == nil || n.count() != 0 {
 		t.Fatalf("err=%v requests=%v", err, n.requests)

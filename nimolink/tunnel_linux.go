@@ -9,15 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +24,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 
 	"github.com/NimoTech/NimoOS-Link/nimolink/direct"
+	"github.com/NimoTech/NimoOS-Link/nimolink/engine"
 )
 
 const pidFile = "/run/nimolink.pid"
@@ -49,7 +47,7 @@ func runUp(c Config, endpoint string, forced bool, mode string, extraAllowed []s
 	if os.Geteuid() != 0 {
 		return errors.New("`nimolink up` creates a network interface: run it as root")
 	}
-	conf, err := uapiConfig(c, endpoint, extraAllowed)
+	conf, err := engine.UAPIConfig(c.engine(), endpoint, extraAllowed)
 	if err != nil {
 		return err
 	}
@@ -121,13 +119,23 @@ func runUp(c Config, endpoint string, forced bool, mode string, extraAllowed []s
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	via := endpoint
+	var start engine.Path
 	if endpoint != "" {
-		setPath(Path{"endpoint", endpoint})
+		start = engine.Path{Type: "endpoint", Endpoint: endpoint}
+		setPath(start)
 	} else {
 		via = "a path still to be found"
 	}
 	if !forced && c.RemoteURL != "" {
-		go connectLoop(ctx, c, dev, bind, agent, mode, trace)
+		eng, err := engine.New(c.engine(), dev, bind, agent, engine.Options{Mode: mode, Endpoint: endpoint, Trace: trace}, cliHooks(os.Stdout, start))
+		if err != nil {
+			return err
+		}
+		go func() {
+			if eng.Run(ctx) != nil {
+				dev.Close() // `up` ends: the device was removed, there is nothing to retry
+			}
+		}()
 	}
 
 	fmt.Printf("tunnel up: this device is %s, the NAS is %s (via %s)\n", c.ClientAddress, c.NASAddress, via)
@@ -135,9 +143,9 @@ func runUp(c Config, endpoint string, forced bool, mode string, extraAllowed []s
 	if endpoint == "" || (!forced && c.RemoteURL != "") {
 		wait = 25 * time.Second // connect, or the relay, may have to find the way first
 	}
-	go reportHandshake(os.Stdout, c.NASAddress, wait, 500*time.Millisecond, func() TunnelStatus {
+	go reportHandshake(os.Stdout, c.NASAddress, wait, 500*time.Millisecond, func() engine.TunnelStatus {
 		get, _ := dev.IpcGet()
-		return parseStatus(get)
+		return engine.ParseStatus(get)
 	}, dev.Wait())
 
 	sig := make(chan os.Signal, 1)
@@ -169,7 +177,7 @@ func runStatus() error {
 			break
 		}
 	}
-	fmt.Println(statusLine(parseStatus(b.String()), time.Now()))
+	fmt.Println(statusLine(engine.ParseStatus(b.String()), time.Now()))
 	if p, err := os.ReadFile(pathFile); err == nil && len(strings.TrimSpace(string(p))) > 0 {
 		fmt.Printf("path: %s\n", strings.TrimSpace(string(p)))
 	}
@@ -239,344 +247,39 @@ func runDown() error {
 	return nil
 }
 
-var (
-	pathMu  sync.Mutex
-	curPath Path
-)
+// clearPath forgets any path on disk.
+func clearPath() { _ = os.Remove(pathFile) }
 
-func currentPath() Path {
-	pathMu.Lock()
-	defer pathMu.Unlock()
-	return curPath
-}
-
-// clearPath forgets any path, in this process and on disk.
-func clearPath() {
-	pathMu.Lock()
-	curPath = Path{}
-	pathMu.Unlock()
-	_ = os.Remove(pathFile)
-}
-
-// setPath records the path for this process and for `status`.
-func setPath(p Path) {
-	pathMu.Lock()
-	curPath = p
-	pathMu.Unlock()
+// setPath records the path for `status`.
+func setPath(p engine.Path) {
 	_ = os.WriteFile(pathFile, []byte(p.Type+" "+p.Endpoint+"\n"), 0o644)
 }
 
-// connectLoop finds the best path and keeps it: at once, then every five
-// minutes, when this machine's addresses change (checked every 5 s), and when
-// the current path stops answering (no handshake within pathStaleAfter).
-//
-// When the current path does not answer, it moves the tunnel onto the relay
-// fallback first (usable in about a second) and keeps looking for a direct
-// path; one that answers replaces the relay, whose connection is closed 30 s
-// later. mode "relay" uses only the relay, "direct" never.
-func connectLoop(ctx context.Context, c Config, dev *device.Device, bind *direct.Bind, agent *direct.Agent, mode string, trace io.Writer) {
-	api := connectAPI(c, trace)
-	var skip netip.Prefix
-	if _, subnet, err := net.ParseCIDR(c.Subnet); err == nil {
-		skip, _ = netip.ParsePrefix(subnet.String())
-	}
-	backoff := 10 * time.Second
-	next := time.Now()
-	lastAddrs := addrSnapshot()
-	wasAlive := false
-	// A pairing endpoint gets a few seconds to answer before the relay: at
-	// home it does, and there the relay is not wanted. Away from home the
-	// relay is dialed meanwhile, so that it is ready when they are up.
-	var early *earlyRelay[*fallbackConn]
-	if currentPath().Endpoint != "" && mode != "relay" {
-		dial := func(ctx context.Context) (*fallbackConn, error) { return dialFallback(ctx, c, trace) }
-		if mode == "direct" {
-			dial = nil
-		}
-		_, early = awaitPairing(ctx, 5*time.Second, time.Second, 250*time.Millisecond,
-			func() bool { return handshakeFresh(dev, time.Minute) }, dial)
-		if ctx.Err() != nil {
-			return
-		}
-	}
-
-	var rs relayState
-	ended := make(chan *fallbackConn)
-	saidUnsupported := false
-	defer func() {
-		if rs.conn != nil {
-			rs.conn.Close()
-		}
-	}()
-	useRelay := func(fc *fallbackConn) {
-		bind.SetRelay(fc)
-		get, _ := dev.IpcGet()
-		if err := dev.IpcSet(freshPeerConfig(c, direct.RelayEndpoint.String(), allowedIPs(get))); err != nil {
-			bind.SetRelay(nil)
-			return
-		}
-		rs.left = time.Time{}
-		setPath(Path{"relay", fc.host})
-		fmt.Printf("path: relay %s\n", fc.host)
-	}
-	var adopt func(time.Time, *fallbackConn, error) bool
-	// toRelay puts the tunnel on the relay: the connection kept from before,
-	// or a new one when one is due. false: up must end.
-	toRelay := func(now time.Time) bool {
-		if rs.conn != nil {
-			useRelay(rs.conn)
-			return true
-		}
-		if !relayDue(now, rs, false) {
-			return true
-		}
-		fc, err := dialFallback(ctx, c, trace)
-		return adopt(now, fc, err)
-	}
-	// adopt takes a dial's result: the tunnel moves onto a new connection,
-	// a failure waits as relayState says. false: up must end.
-	adopt = func(now time.Time, fc *fallbackConn, err error) bool {
-		switch {
-		case ctx.Err() != nil:
-			return true
-		case errors.Is(err, ErrDeviceRemoved):
-			fmt.Println(err)
-			dev.Close()
-			return false
-		case errors.Is(err, errFallbackUnsupported):
-			if !saidUnsupported {
-				fmt.Println(err)
-				saidUnsupported = true
+// cliHooks print what the engine reports, as `up` always has: each path it
+// moves the tunnel onto ("path: …", also written for `status`), the events
+// that need the user's attention, and the lines meant for people. start is
+// the path `up` set before the engine ran.
+func cliHooks(out io.Writer, start engine.Path) engine.Hooks {
+	shown := engine.State{Path: start}
+	return engine.Hooks{
+		OnState: func(s engine.State) {
+			if s.Path == shown.Path && s.Since.Equal(shown.Since) {
+				return // only readiness or the relay connection changed
 			}
-			rs.next = now.Add(relayUnsupportedWait)
-		case err != nil:
-			rs.failed(time.Now())
-			if trace != nil {
-				fmt.Fprintf(trace, "fallback: %v; next try in %s\n", err, rs.next.Sub(time.Now()).Round(time.Second))
+			shown = s
+			setPath(s.Path)
+			fmt.Fprintf(out, "path: %s %s\n", s.Path.Type, s.Path.Endpoint)
+		},
+		OnEvent: func(ev engine.Event) {
+			switch ev.Kind {
+			case engine.KindRepairRequired, engine.KindRelayUnsupported, engine.KindConnectUnsupported, engine.KindNASKeyChanged:
+				fmt.Fprintln(out, ev.Message)
 			}
-		default:
-			rs.conn = fc
-			go func() {
-				err := fc.Run(bind)
-				if trace != nil {
-					fmt.Fprintf(trace, "fallback: connection closed (%v)\n", err)
-				}
-				select {
-				case ended <- fc:
-				case <-ctx.Done():
-				}
-			}()
-			useRelay(fc)
-		}
-		return true
-	}
-
-	if early != nil && !adopt(time.Now(), early.conn, early.err) {
-		return
-	}
-
-	for {
-		now := time.Now()
-		cur := currentPath()
-		onRelay := cur.Type == "relay"
-		alive := handshakeFresh(dev, pathStaleAfter(c.Keepalive))
-		if onRelay && rs.conn == nil {
-			alive = false // the connection under it is gone
-		}
-		died := wasAlive && !alive
-		wasAlive = alive
-
-		// Already on a live relay connection: nothing more to do here (the
-		// handshake may still be on its way).
-		onLiveRelay := onRelay && rs.conn != nil
-		if mode != "direct" && ((!alive && !onLiveRelay) || (mode == "relay" && !onRelay)) {
-			if !toRelay(now) {
-				return
+		},
+		Log: func(l engine.Level, line string) {
+			if l >= engine.LevelInfo {
+				fmt.Fprintln(out, line)
 			}
-		}
-
-		addrs := addrSnapshot()
-		changed := addrs != lastAddrs
-		if mode != "relay" && attemptDue(time.Now(), next, died, changed) {
-			lastAddrs = addrs
-			cur = currentPath()
-			found, curAnswered, err := findPath(ctx, c, api, agent, listenPort(dev), skip, cur, changed, trace)
-			// After a network change the old path answering nothing in this
-			// round means it is gone: use the relay until a direct one answers.
-			curGone := changed && cur.Endpoint != "" && cur.Type != "relay" && !curAnswered &&
-				(err == nil || errors.Is(err, errNoAnswer))
-			switch {
-			case ctx.Err() != nil:
-				return
-			case errors.Is(err, ErrDeviceRemoved):
-				fmt.Println(err)
-				dev.Close() // `up` ends: there is nothing to retry
-				return
-			case errors.Is(err, ErrNoConnect):
-				fmt.Println(err)
-				next = time.Now().Add(time.Hour) // an older NAS: stay on pairing's endpoint
-			case err != nil:
-				fmt.Printf("no direct path yet (%v); trying again in %s\n", err, backoff)
-				next = time.Now().Add(backoff)
-				if backoff *= 2; backoff > 5*time.Minute {
-					backoff = 5 * time.Minute
-				}
-			default:
-				backoff = 10 * time.Second
-				next = time.Now().Add(5 * time.Minute)
-				if shouldSwitch(cur, aliveForSwitch(alive, changed, curAnswered), found) {
-					if cur.Type == "relay" {
-						// First: late relayed packets must not pull WireGuard back.
-						bind.SetRelay(nil)
-					}
-					if err := dev.IpcSet(endpointConfig(c, found.Endpoint)); err != nil {
-						if cur.Type == "relay" && rs.conn != nil {
-							bind.SetRelay(rs.conn) // stay where we were
-						}
-					} else {
-						if cur.Type == "relay" {
-							rs.left = time.Now()
-						}
-						setPath(found)
-						fmt.Printf("path: %s %s\n", found.Type, found.Endpoint)
-						curGone = false
-					}
-				}
-			}
-			if curGone && mode != "direct" && !toRelay(time.Now()) {
-				return
-			}
-		}
-
-		// A relayed packet WireGuard took in before the switch can still
-		// make it roam back to the relay endpoint: point it at the path again.
-		if p := currentPath(); p.Type != "" && p.Type != "relay" && peerEndpoint(dev) == direct.RelayEndpoint.String() {
-			_ = dev.IpcSet(endpointConfig(c, p.Endpoint))
-		}
-
-		if relayCloseDue(time.Now(), rs, currentPath().Type == "relay") {
-			rs.conn.Close() // its Run ends; ended then names a connection no longer ours
-			rs.conn = nil
-		}
-
-		wait := 5 * time.Second
-		if currentPath().Type == "relay" && rs.conn == nil {
-			if d := time.Until(rs.next); d < wait {
-				wait = max(d, 100*time.Millisecond)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case fc := <-ended:
-			fc.Close()
-			if fc == rs.conn {
-				rs.conn = nil
-				bind.SetRelay(nil)
-				if time.Since(fc.opened) >= relayKeep {
-					rs.backoff = 0 // it worked for a while: start again at 1 s
-				}
-				rs.failed(time.Now())
-			}
-		case <-time.After(wait):
-		}
+		},
 	}
-}
-
-// errNoAnswer: connect worked, but none of the NAS's addresses answered.
-var errNoAnswer = errors.New("no address answered")
-
-// findPath runs connect and the checks. With recheck it also asks whether
-// cur still answers in this session (after a network change), also when no
-// new address answered.
-func findPath(ctx context.Context, c Config, api *API, agent *direct.Agent, port uint16, skip netip.Prefix, cur Path, recheck bool, trace io.Writer) (Path, bool, error) {
-	cands := direct.SystemCandidates(port, skip)
-	if srv := stunServerFor(c); srv != "" {
-		if ap, err := resolveUDP4(srv); err == nil {
-			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			if refl, err := agent.Reflexive(rctx, ap); err == nil {
-				cands = append(cands, direct.Candidate{Type: "stun", Addr: refl.String()})
-			}
-			cancel()
-		}
-	}
-	res, key, err := openSession(api, c, cands)
-	if err != nil {
-		return Path{}, false, err
-	}
-	agent.SetSession(res.Session, key)
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	won, checkErr := agent.Check(cctx, res.Candidates, res.Session, key)
-	if trace != nil {
-		fmt.Fprintf(trace, "checks: offered %v, NAS %v -> %+v %v\n", cands, res.Candidates, won, checkErr)
-	}
-	answered := false
-	if recheck && cur.Endpoint != "" && cur.Type != "relay" {
-		if checkErr == nil && cur.Endpoint == won.Addr {
-			answered = true
-		} else {
-			rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			_, err := agent.Check(rctx, []direct.Candidate{{Type: cur.Type, Addr: cur.Endpoint}}, res.Session, key)
-			cancel()
-			answered = err == nil
-		}
-	}
-	if checkErr != nil {
-		return Path{}, answered, fmt.Errorf("%w: %v", errNoAnswer, checkErr)
-	}
-	return Path{won.Type, won.Addr}, answered, nil
-}
-
-func listenPort(dev *device.Device) uint16 {
-	get, err := dev.IpcGet()
-	if err != nil {
-		return 0
-	}
-	for _, line := range strings.Split(get, "\n") {
-		if v, ok := strings.CutPrefix(line, "listen_port="); ok {
-			p, _ := strconv.Atoi(v)
-			return uint16(p)
-		}
-	}
-	return 0
-}
-
-func peerEndpoint(dev *device.Device) string {
-	get, err := dev.IpcGet()
-	if err != nil {
-		return ""
-	}
-	return parseStatus(get).Endpoint
-}
-
-func handshakeFresh(dev *device.Device, d time.Duration) bool {
-	get, err := dev.IpcGet()
-	if err != nil {
-		return false
-	}
-	hs := parseStatus(get).LastHandshake
-	return !hs.IsZero() && time.Since(hs) < d
-}
-
-func addrSnapshot() string {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return ""
-	}
-	var out []string
-	for _, a := range addrs {
-		out = append(out, a.String())
-	}
-	sort.Strings(out)
-	return strings.Join(out, ",")
-}
-
-func resolveUDP4(hostport string) (netip.AddrPort, error) {
-	a, err := net.ResolveUDPAddr("udp4", hostport)
-	if err != nil {
-		return netip.AddrPort{}, err
-	}
-	ap := a.AddrPort()
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }

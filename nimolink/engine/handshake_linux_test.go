@@ -1,6 +1,6 @@
 //go:build linux
 
-package main
+package engine
 
 import (
 	"fmt"
@@ -19,9 +19,9 @@ import (
 // goes nowhere, as when the pairing endpoint is out of reach.
 func wgPair(t *testing.T) (client *device.Device, c Config, nasAddr string) {
 	t.Helper()
-	cPriv, cPub, _ := newKeyPair()
-	nPriv, nPub, _ := newKeyPair()
-	hex := func(k string) string { h, _ := hexKey(k); return h }
+	cPriv, cPub, _ := NewKeyPair()
+	nPriv, nPub, _ := NewKeyPair()
+	hex := func(k string) string { h, _ := HexKey(k); return h }
 	quiet := device.NewLogger(device.LogLevelSilent, "")
 	up := func(conf string) *device.Device {
 		d := device.NewDevice(tuntest.NewChannelTUN().TUN(), conn.NewDefaultBind(), quiet)
@@ -44,7 +44,7 @@ func wgPair(t *testing.T) (client *device.Device, c Config, nasAddr string) {
 	t.Cleanup(func() { dead.Close() })
 
 	c = testConfig(t)
-	c.PrivateKey, c.NASPublicKey = cPriv, nPub
+	c.PrivateKey, c.NASPublicKey = NewSecret(cPriv), nPub
 	client = up(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nendpoint=%s\npersistent_keepalive_interval=25\nallowed_ip=%s\nallowed_ip=192.0.2.9/32\n",
 		hex(cPriv), hex(nPub), dead.LocalAddr(), c.Subnet))
 	time.Sleep(300 * time.Millisecond) // the first initiation has gone to the dead port
@@ -64,7 +64,7 @@ func handshakeWithin(d *device.Device, wait time.Duration) bool {
 // WireGuard's 5 s retry.
 func TestEndpointChangeWaitsForRetry(t *testing.T) {
 	client, c, nasAddr := wgPair(t)
-	if err := client.IpcSet(endpointConfig(c, nasAddr)); err != nil {
+	if err := client.IpcSet(EndpointConfig(c, nasAddr)); err != nil {
 		t.Fatal(err)
 	}
 	if handshakeWithin(client, 1500*time.Millisecond) {
@@ -76,9 +76,9 @@ func TestEndpointChangeWaitsForRetry(t *testing.T) {
 func TestFreshPeerShakesHandsAtOnce(t *testing.T) {
 	client, c, nasAddr := wgPair(t)
 	get, _ := client.IpcGet()
-	before := allowedIPs(get)
+	before := AllowedIPs(get)
 	start := time.Now()
-	if err := client.IpcSet(freshPeerConfig(c, nasAddr, before)); err != nil {
+	if err := client.IpcSet(FreshPeerConfig(c, nasAddr, before)); err != nil {
 		t.Fatal(err)
 	}
 	if !handshakeWithin(client, time.Second) {
@@ -86,7 +86,7 @@ func TestFreshPeerShakesHandsAtOnce(t *testing.T) {
 	}
 	t.Logf("handshake %v after the switch", time.Since(start).Round(time.Millisecond))
 	get, _ = client.IpcGet()
-	after := allowedIPs(get)
+	after := AllowedIPs(get)
 	if strings.Join(after, ",") != strings.Join(before, ",") || len(after) != 2 {
 		t.Fatalf("allowed IPs %v, were %v", after, before)
 	}

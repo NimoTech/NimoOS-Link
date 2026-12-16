@@ -6,15 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/NimoTech/NimoOS-Link/nimolink/engine"
 )
 
-// Config is everything pairing produced. It holds the client's private key
-// and its device credential: the file is 0600.
+// Config is everything pairing produced, as the config file holds it. It
+// holds the client's private key and its device credential in the clear:
+// the file is 0600. Everything else uses engine.Config (Config.engine), where
+// the two are Secrets.
 type Config struct {
 	NAS           string   `json:"nas"` // the address pairing was done with
 	Username      string   `json:"username"`
@@ -31,6 +33,14 @@ type Config struct {
 	Keepalive     int      `json:"keepalive"`
 	MTU           int      `json:"mtu"`
 	STUNServer    string   `json:"stun_server,omitempty"`
+}
+
+func (c Config) engine() engine.Config {
+	return engine.Config{NAS: c.NAS, Username: c.Username, DeviceID: c.DeviceID,
+		DeviceToken: engine.NewSecret(c.DeviceToken), PrivateKey: engine.NewSecret(c.PrivateKey),
+		NASPublicKey: c.NASPublicKey, NASAddress: c.NASAddress, ClientAddress: c.ClientAddress, Subnet: c.Subnet,
+		Port: c.Port, Endpoints: c.Endpoints, RemoteURL: c.RemoteURL, Keepalive: c.Keepalive, MTU: c.MTU,
+		STUNServer: c.STUNServer}
 }
 
 // configDirE is where the configuration lives: NIMOLINK_CONFIG, else the
@@ -160,7 +170,7 @@ func loadConfig() (Config, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return c, &noUsableConfig{"the config file " + path + " is damaged: " + err.Error()}
 	}
-	if err := validatePairing(c); err != nil {
+	if err := engine.ValidatePairing(c.engine()); err != nil {
 		return c, &noUsableConfig{"the config file " + path + " is unusable (" + err.Error() + "): pair again"}
 	}
 	return c, nil
@@ -197,18 +207,4 @@ func (c Config) save() (err error) {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dir, "config.json"))
-}
-
-// stunServerFor: what pairing said, else the remote address's host on 3478
-// (the relay's wildcard name points at the relay host). Pairings from step 1
-// have no stun_server and need no new pairing.
-func stunServerFor(c Config) string {
-	if c.STUNServer != "" {
-		return c.STUNServer
-	}
-	u, err := url.Parse(c.RemoteURL)
-	if err != nil || u.Hostname() == "" {
-		return ""
-	}
-	return net.JoinHostPort(u.Hostname(), "3478")
 }

@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"encoding/base64"
@@ -8,7 +8,7 @@ import (
 )
 
 func TestKeyPair(t *testing.T) {
-	priv, pub, err := newKeyPair()
+	priv, pub, err := NewKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,11 +19,11 @@ func TestKeyPair(t *testing.T) {
 	if len(b) != 32 || b[0]&7 != 0 || b[31]&128 != 0 || b[31]&64 == 0 {
 		t.Fatalf("private key is not clamped: %x", b)
 	}
-	p2, _, _ := newKeyPair()
+	p2, _, _ := NewKeyPair()
 	if p2 == priv {
 		t.Fatal("two calls gave the same key")
 	}
-	h, err := hexKey(pub)
+	h, err := HexKey(pub)
 	if err != nil || len(h) != 64 {
 		t.Fatalf("hex %q %v", h, err)
 	}
@@ -31,8 +31,8 @@ func TestKeyPair(t *testing.T) {
 		t.Fatal("hexKey does not round-trip")
 	}
 	for _, bad := range []string{"", "short", pub[:43], pub + "A"} {
-		if _, err := hexKey(bad); err == nil {
-			t.Errorf("hexKey(%q) accepted", bad)
+		if _, err := HexKey(bad); err == nil {
+			t.Errorf("HexKey(%q) accepted", bad)
 		}
 	}
 }
@@ -41,7 +41,7 @@ func TestCheckNASKey(t *testing.T) {
 	stored := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	other := make([]byte, 32)
 	other[0] = 1
-	if err := checkNASKey(stored, stored); err != nil {
+	if err := CheckNASKey(stored, stored); err != nil {
 		t.Fatalf("same key: %v", err)
 	}
 	for name, got := range map[string]string{
@@ -49,7 +49,7 @@ func TestCheckNASKey(t *testing.T) {
 		"missing":     "",
 		"not a key":   "pk",
 	} {
-		if err := checkNASKey(stored, got); !errors.Is(err, ErrNASKeyChanged) {
+		if err := CheckNASKey(stored, got); !errors.Is(err, ErrNASKeyChanged) {
 			t.Errorf("%s: %v, want ErrNASKeyChanged", name, err)
 		}
 	}

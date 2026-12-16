@@ -26,6 +26,11 @@
 # the relay to a direct path. strict maps a new port for each destination
 # (symmetric NAT): punching cannot work and the client must stay on the relay.
 # Needs what RELAY=1 needs; the two do not go together.
+# CLIENT=mobile runs the client through the mobile library instead:
+# MOBILEBIN=<e2e/mobileclient built for this machine> does `up` and `status`
+# (BIN still pairs). The library has no option to send other networks into
+# the tunnel, so the check that the home router does not answer through it
+# (end of step 6, secondary to the kernel's decisions) is skipped.
 # KEEP_TRACE=1 keeps the run's `nimolink --trace` output (pair.trace, up.log,
 # up.trace; passwords, tokens and check keys are hidden) in a new directory
 # the script makes under /tmp, private to root; it prints where.
@@ -58,6 +63,12 @@ case "$NAT" in
   *) fail "NAT must be easy or strict, not $NAT" ;;
 esac
 [ -z "$NAT" ] || [ "$RELAY" != 1 ] || fail "RELAY=1 and NAT do not go together"
+CLIENT=${CLIENT:-cli}
+case "$CLIENT" in
+  cli) UPBIN=$BIN ;;
+  mobile) UPBIN=${MOBILEBIN:?path to the mobileclient binary (CLIENT=mobile)} ;;
+  *) fail "CLIENT must be cli or mobile, not $CLIENT" ;;
+esac
 # both reach the relay from the namespace
 VIA_RELAY=0
 if [ "$RELAY" = 1 ] || [ -n "$NAT" ]; then VIA_RELAY=1; fi
@@ -80,7 +91,7 @@ if [ -n "$NAT" ]; then # what only the client's router adds
   [[ $addrs =~ 10\.199\.1\. || $routes =~ 10\.199\.1\. ]] && fail "10.199.1.0/24 is already in use on this host"
 fi
 # `ip netns exec` does not isolate /run: a real tunnel would collide with ours.
-for f in /run/nimolink.pid /var/run/wireguard/nimolink0.sock; do
+for f in /run/nimolink.pid /var/run/wireguard/nimolink0.sock /run/nimolink-mobile.json; do
   [ ! -e "$f" ] || fail "$f exists: a nimolink tunnel is running on this host; stop it first"
 done
 
@@ -133,7 +144,7 @@ cleanup() {
   [ "$MADE_RNS" = 0 ] || ip netns del "$RNS" 2>/dev/null || true
   [ "$MADE_LINK" = 0 ] || ip link del "$HOST_IF" 2>/dev/null || true
   if [ "$CLIENT_STARTED" = 1 ]; then
-    for f in /run/nimolink.pid /var/run/wireguard/nimolink0.sock; do
+    for f in /run/nimolink.pid /var/run/wireguard/nimolink0.sock /run/nimolink-mobile.json; do
       if [ -e "$f" ]; then rm -f "$f"; echo "removed leftover $f"; fi
     done
   fi
@@ -327,40 +338,44 @@ fi
 #    show in step 6 that the NAS passes nothing on.
 GW=$(ip route show default | awk '{print $3; exit}')
 CLIENT_STARTED=1
-inns "$BIN" --trace up -test-allowed-ips "$GW/32" >"$NIMOLINK_CONFIG/up.log" 2>"$NIMOLINK_CONFIG/trace.log" &
+if [ "$CLIENT" = mobile ]; then
+  inns "$UPBIN" --trace up >"$NIMOLINK_CONFIG/up.log" 2>"$NIMOLINK_CONFIG/trace.log" &
+else
+  inns "$BIN" --trace up -test-allowed-ips "$GW/32" >"$NIMOLINK_CONFIG/up.log" 2>"$NIMOLINK_CONFIG/trace.log" &
+fi
 UP_PID=$!
 for i in $(seq 1 60); do grep -q "^connected" "$NIMOLINK_CONFIG/up.log" && break; sleep 0.5; done
 grep -q "^connected" "$NIMOLINK_CONFIG/up.log" || { cat "$NIMOLINK_CONFIG/up.log"; fail "no handshake"; }
 if [ "$RELAY" = 1 ]; then
-  inns "$BIN" status | grep -q "^over the relay" || fail "status does not say relay: $(inns "$BIN" status)"
-  inns "$BIN" status | grep -q "^path: relay $RELAY_HOST" || fail "status path: $(inns "$BIN" status)"
+  inns "$UPBIN" status | grep -q "^over the relay" || fail "status does not say relay: $(inns "$UPBIN" status)"
+  inns "$UPBIN" status | grep -q "^path: relay $RELAY_HOST" || fail "status path: $(inns "$UPBIN" status)"
 elif [ "$NAT" = easy ]; then
   # Nothing answers directly before both sides punch: the relay first, then
   # a direct path through both "routers".
   moved=no
   for i in $(seq 1 60); do
-    p=$(inns "$BIN" status | sed -n 's/^path: //p')
+    p=$(inns "$UPBIN" status | sed -n 's/^path: //p')
     if [ -n "$p" ] && [[ $p != relay* ]]; then moved=yes; echo "info: direct ~${i}s after connecting: $p"; break; fi
     sleep 1
   done
-  [ "$moved" = yes ] || fail "behind an easy NAT, still not direct 60 s after connecting: $(inns "$BIN" status)"
+  [ "$moved" = yes ] || fail "behind an easy NAT, still not direct 60 s after connecting: $(inns "$UPBIN" status)"
   # one of the NAS's addresses on the test network (the STUN service's too)
-  inns "$BIN" status | grep -q "^direct to 10\.199\.0\.[0-9]*:$WG_PORT," || fail "status: $(inns "$BIN" status)"
+  inns "$UPBIN" status | grep -q "^direct to 10\.199\.0\.[0-9]*:$WG_PORT," || fail "status: $(inns "$UPBIN" status)"
   ok "easy NAT: punched through to a direct path ($p)"
 elif [ "$NAT" = strict ]; then
   # A new port for each destination: what STUN saw is not where the client
   # sends from, so the NAS's punches miss. It stays on the relay.
   for i in $(seq 1 45); do
-    p=$(inns "$BIN" status | sed -n 's/^path: //p')
+    p=$(inns "$UPBIN" status | sed -n 's/^path: //p')
     [[ -z $p || $p == relay* ]] || fail "behind a strict NAT the client found a direct path ($p): the test does not model what it should"
     sleep 1
   done
-  inns "$BIN" status | grep -q "^path: relay $RELAY_HOST" || fail "status path: $(inns "$BIN" status)"
+  inns "$UPBIN" status | grep -q "^path: relay $RELAY_HOST" || fail "status path: $(inns "$UPBIN" status)"
   ok "strict NAT: no direct path in 45 s, the relay carries the tunnel"
 else
-  inns "$BIN" status | grep -q "^direct to" || fail "status does not say direct"
+  inns "$UPBIN" status | grep -q "^direct to" || fail "status does not say direct"
 fi
-ok "tunnel up: $(inns "$BIN" status)"
+ok "tunnel up: $(inns "$UPBIN" status)"
 
 # 3. the panel answers on the virtual address
 code=$(inns curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$NAS_VIP/v1/gateway/device-info")
@@ -381,7 +396,7 @@ assert any(c['type']=='lan' and c['addr']=='$HOST_IP:51900' for c in d['candidat
 " || fail "connect over the tunnel: $out"
 code=$(inns curl -s -m 5 -o /dev/null -w '%{http_code}' -H @"$WORK/devhdr" -H 'Content-Type: application/json' -d '{"candidates":[]}' "http://$HOST_IP/v1/gateway/direct/connect")
 [ "$code" = 403 ] || fail "connect from the home network: HTTP $code, want 403"
-inns "$BIN" status | grep -q "^path: " || fail "status does not show the path"
+inns "$UPBIN" status | grep -q "^path: " || fail "status does not show the path"
 ! grep -q "another key than the one paired" "$NIMOLINK_CONFIG/up.log" || fail "the client refused the NAS's connect answer: $(cat "$NIMOLINK_CONFIG/up.log")"
 ok "connect: over the tunnel it answers with the home address; from the home network it is refused"
 
@@ -490,7 +505,9 @@ grep -Eq '^5200:.*iif nimo0.*prohibit' <<<"$rules" || fail "no 'iif nimo0 prohib
 $rules"
 ok "the NAS forwards nothing: forwarding off on nimo0, prohibit rule at priority 5200, route lookup refused"
 # secondary: the home router does not answer through the tunnel either
-if inns ping -c 2 -W 2 "$GW" >/dev/null 2>&1; then fail "the home router ($GW) answered through the tunnel"; fi
+if [ "$CLIENT" = mobile ]; then
+  echo "info: CLIENT=mobile: the home router's address is not sent into the tunnel; its ping is not tried"
+elif inns ping -c 2 -W 2 "$GW" >/dev/null 2>&1; then fail "the home router ($GW) answered through the tunnel"; fi
 
 if [ "$RELAY" = 1 ]; then
   # 6c. the relay holds the fallback to its rate (5 Mbps by default): a 20 MB
@@ -512,25 +529,32 @@ if [ "$RELAY" = 1 ]; then
   inns ip addr add 10.199.0.3/24 dev nlc-ns
   moved=no
   for i in $(seq 1 60); do
-    p=$(inns "$BIN" status | sed -n 's/^path: //p')
+    p=$(inns "$UPBIN" status | sed -n 's/^path: //p')
     if [ -n "$p" ] && [[ $p != relay* ]]; then moved=yes; echo "info: direct after ~${i}s: $p"; break; fi
     sleep 1
   done
-  [ "$moved" = yes ] || fail "still on the relay 60 s after UDP was let through: $(inns "$BIN" status)"
-  inns "$BIN" status | grep -q "^direct to" || fail "status: $(inns "$BIN" status)"
+  [ "$moved" = yes ] || fail "still on the relay 60 s after UDP was let through: $(inns "$UPBIN" status)"
+  inns "$UPBIN" status | grep -q "^direct to" || fail "status: $(inns "$UPBIN" status)"
   code=$(inns curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$NAS_VIP/v1/gateway/device-info")
   [ "$code" = 200 ] || fail "panel after moving to the direct path: HTTP $code"
   ok "moved to the direct path: $p"
 
   # 6e. UDP blocked again plus another address change: back on the relay.
+  #     The change goes to an address list the client has never had (.3
+  #     swapped for .4), not back to the one before 6d: a round of 6d that
+  #     started before .3 came and the 6d loop breaking on its direct path
+  #     can leave the client's 5 s address check without ever seeing .3, and
+  #     a list back to the old one would then look unchanged; the lan path
+  #     would only count as dead after 160 s without a handshake.
   inns iptables -I OUTPUT -p udp -j DROP
+  inns ip addr add 10.199.0.4/24 dev nlc-ns
   inns ip addr del 10.199.0.3/24 dev nlc-ns
   back=no
   for i in $(seq 1 45); do
-    if inns "$BIN" status | grep -q "^path: relay"; then back=yes; echo "info: back on the relay after ~${i}s"; break; fi
+    if inns "$UPBIN" status | grep -q "^path: relay"; then back=yes; echo "info: back on the relay after ~${i}s"; break; fi
     sleep 1
   done
-  [ "$back" = yes ] || fail "not back on the relay 45 s after UDP was blocked: $(inns "$BIN" status)"
+  [ "$back" = yes ] || fail "not back on the relay 45 s after UDP was blocked: $(inns "$UPBIN" status)"
   for i in $(seq 1 30); do
     code=$(inns curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$NAS_VIP/v1/gateway/device-info") || code=000
     [ "$code" = 200 ] && break

@@ -1,0 +1,154 @@
+# What package nimolink (nimolink/mobile) exports. Design §3.9: once the
+# first build has gone out, lines here are only ever added, never changed or
+# removed. TestNamesOnlyGrow compares this list with the source.
+#
+#   const <Name> <value> | func <Name> | type <Name>
+#   field <Type>.<Name> <json key> | method <Type>.<Name>
+
+# Functions and types (design §3.2)
+func Version
+func GenerateKeyPair
+func CheckConfig
+func TunnelSettings
+func NewTunnel
+type KeyPair
+type Settings
+type Host
+type Tunnel
+type Status
+type Event
+
+field KeyPair.PrivateKey private_key
+field KeyPair.PublicKey public_key
+
+field Settings.Address address
+field Settings.PrefixLength prefix_length
+field Settings.SubnetMask subnet_mask
+field Settings.Route route
+field Settings.MTU mtu
+field Settings.NASAddress nas_address
+
+method Host.Protect
+method Host.Resolve
+method Host.OnStatus
+method Host.OnEvent
+method Host.Log
+
+method Tunnel.Start
+method Tunnel.NetworkChanged
+method Tunnel.Stop
+method Tunnel.Status
+method Tunnel.StatusJSON
+method Tunnel.Diagnostics
+
+# Status (design §3.5)
+field Status.State state
+field Status.StateSinceMs state_since_ms
+field Status.Path path
+field Status.Endpoint endpoint
+field Status.LastHandshakeMs last_handshake_ms
+field Status.FirstHandshakeAfterMs first_handshake_after_ms
+field Status.RxBytes rx_bytes
+field Status.TxBytes tx_bytes
+field Status.AppRxBytes app_rx_bytes
+field Status.AppTxBytes app_tx_bytes
+field Status.Relay relay
+field Status.Problem problem
+field Status.Network network
+
+# Event (design §3.6)
+field Event.Kind kind
+field Event.Code code
+field Event.Message message
+field Event.Fatal fatal
+field Event.AtMs at_ms
+field Event.Path path
+field Event.Endpoint endpoint
+field Event.ElapsedMs elapsed_ms
+
+# States
+const StateEstablishing establishing
+const StateReady ready
+const StateStopped stopped
+
+# Paths
+const PathEndpoint endpoint
+const PathLAN lan
+const PathIPv6 ipv6
+const PathSTUN stun
+const PathRelay relay
+
+# The relay fallback (Status.Relay)
+const RelayConnecting connecting
+const RelayOpen open
+const RelayUnavailable unavailable
+const RelayUnsupported unsupported
+const RelayFailed failed
+
+# Event kinds
+const KindFirstHandshake first_handshake
+const KindRepairRequired repair_required
+const KindRelayUnavailable relay_unavailable
+const KindRelayUnsupported relay_unsupported
+const KindConnectUnsupported connect_unsupported
+const KindNASKeyChanged nas_key_changed
+const KindProtectFailed protect_failed
+const KindWarning warning
+const KindStopped stopped
+
+# Event codes
+const CodeClientInvalid CLIENT_INVALID
+const CodeTokenInvalid TOKEN_INVALID
+const CodeTokenRequired TOKEN_REQUIRED
+const CodeRelayStatus1 RELAY_STATUS_1
+const CodeRelayStatus2 RELAY_STATUS_2
+const CodeRelayUnsupported RELAY_UNSUPPORTED
+const CodeConnectUnsupported CONNECT_UNSUPPORTED
+const CodeNASKeyChanged NAS_KEY_CHANGED
+const CodeProtectFailed PROTECT_FAILED
+const CodeSTUNFailed STUN_FAILED
+const CodeBadAddress BAD_ADDRESS
+const CodeHostStop HOST_STOP
+const CodeRepairRequired REPAIR_REQUIRED
+const CodeTUNFailed TUN_FAILED
+const CodeInternal INTERNAL
+
+# Problems (Status.Problem)
+const ProblemStarting STARTING
+const ProblemNoNetwork NO_NETWORK
+const ProblemNoRemote NO_REMOTE
+const ProblemNASUnreachable NAS_UNREACHABLE
+const ProblemDirectOff DIRECT_OFF
+const ProblemNASBusy NAS_BUSY
+const ProblemRateLimited RATE_LIMITED
+const ProblemRelayUnavailable RELAY_UNAVAILABLE
+const ProblemRelayFailed RELAY_FAILED
+const ProblemNoDirectPath NO_DIRECT_PATH
+const ProblemNASTooOld NAS_TOO_OLD
+const ProblemNASKeyChanged NAS_KEY_CHANGED
+const ProblemPathLost PATH_LOST
+
+# Start's error prefixes ("BAD_CONFIG: …")
+const ErrorBadConfig BAD_CONFIG
+const ErrorBadNetwork BAD_NETWORK
+const ErrorBadTUN BAD_TUN
+const ErrorAlreadyStarted ALREADY_STARTED
+const ErrorProtectFailed PROTECT_FAILED
+
+# Host.Log levels
+const LogDebug 0
+const LogInfo 1
+const LogWarn 2
+const LogError 3
+
+# Network JSON kind (design §3.4)
+const NetworkWifi wifi
+const NetworkCellular cellular
+const NetworkEthernet ethernet
+const NetworkOther other
+const NetworkNone none
+
+# options.path_mode (design §3.3)
+const PathModeAuto auto
+const PathModeDirect direct
+const PathModeRelay relay
