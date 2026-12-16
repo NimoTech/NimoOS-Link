@@ -1,0 +1,289 @@
+# Publishes the NimoLink mobile library for the apps as a GitHub Release when a
+# nimolink/v<version> tag is pushed: the xcframework is built on macOS, the aar
+# on Linux, both with nimolink/mobile/build.sh at the tagged commit. The
+# Release carries Nimolink.xcframework.zip, nimolink.aar, nimolink-sources.jar,
+# THIRD_PARTY_NOTICES.txt and SHA256SUMS; its notes list every file's name,
+# size and SHA-256, so that a file fetched some other way can be checked
+# against the page.
+#
+# Started by hand, it builds and checks the same way but publishes nothing: the
+# files and the notes it would publish stay downloadable from the run.
+name: nimolink mobile release
+
+on:
+  push:
+    tags:
+      - "nimolink/v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for a trial build, e.g. 0.1.0-rc.1 (nothing is published)
+        required: true
+        default: 0.0.0-trial
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nimolink-mobile-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Version from the tag
+        id: version
+        env:
+          TRIAL_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=${GITHUB_REF_NAME#nimolink/v}
+          else
+            version=$TRIAL_VERSION
+          fi
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version '$version' is not <major>.<minor>.<patch>[-<pre-release>]"
+            exit 1
+          fi
+          prerelease=false
+          if [[ $version == *-* ]]; then prerelease=true; fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+
+  ios:
+    name: iOS xcframework
+    needs: version
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.build.outputs.commit }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: nimolink/go.mod
+          cache: false
+
+      - name: Install gomobile
+        working-directory: nimolink
+        run: |
+          mobile=$(awk '$1 == "golang.org/x/mobile" {print $2}' go.mod)
+          GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
+          export GOTOOLCHAIN
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile" "golang.org/x/mobile/cmd/gobind@$mobile"
+          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+
+      - name: Build
+        id: build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          bash nimolink/mobile/build.sh ios "$VERSION"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nimolink-ios
+          path: |
+            nimolink/build/Nimolink.xcframework.zip
+            nimolink/build/THIRD_PARTY_NOTICES.txt
+            nimolink/build/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  android:
+    name: Android aar
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.build.outputs.commit }}
+    env:
+      # The Android command-line tools, pinned (sha256 of Google's zip; Google
+      # lists its sha1 004febf4fc1c08a429c3a8bb9811ce5b48c69652).
+      CMDLINE_TOOLS_URL: https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
+      CMDLINE_TOOLS_SHA256: c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3
+      # gomobile needs some android.jar; 36 is the app's targetSdk. NDK r28 and
+      # later align the 64-bit libraries for 16 KB pages.
+      ANDROID_PLATFORM: platforms;android-36
+      ANDROID_NDK: ndk;29.0.14206865
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: nimolink/go.mod
+          cache: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the Android SDK and NDK
+        run: |
+          sdk=$RUNNER_TEMP/android-sdk
+          mkdir -p "$sdk/cmdline-tools"
+          curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" "$CMDLINE_TOOLS_URL"
+          echo "$CMDLINE_TOOLS_SHA256  $RUNNER_TEMP/cmdline-tools.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/cmdline-tools"
+          mv "$RUNNER_TEMP/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          sdkmanager=$sdk/cmdline-tools/latest/bin/sdkmanager
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses >/dev/null
+          "$sdkmanager" --sdk_root="$sdk" --install "$ANDROID_PLATFORM" "$ANDROID_NDK" >/dev/null
+          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/${ANDROID_NDK#ndk;}" >>"$GITHUB_ENV"
+
+      - name: Install gomobile
+        working-directory: nimolink
+        run: |
+          mobile=$(awk '$1 == "golang.org/x/mobile" {print $2}' go.mod)
+          GOTOOLCHAIN=$(awk '$1 == "toolchain" {print $2}' go.mod)
+          export GOTOOLCHAIN
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile" "golang.org/x/mobile/cmd/gobind@$mobile"
+          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+
+      - name: Build
+        id: build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+          bash nimolink/mobile/build.sh android "$VERSION"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nimolink-android
+          path: |
+            nimolink/build/nimolink.aar
+            nimolink/build/nimolink-sources.jar
+            nimolink/build/THIRD_PARTY_NOTICES.txt
+            nimolink/build/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  release:
+    name: Release
+    needs: [version, ios, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that writes: it creates the Release and uploads its files.
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      IOS_COMMIT: ${{ needs.ios.outputs.commit }}
+      ANDROID_COMMIT: ${{ needs.android.outputs.commit }}
+    steps:
+      - name: Download the iOS build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nimolink-ios
+          path: builds/nimolink-ios
+
+      - name: Download the Android build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nimolink-android
+          path: builds/nimolink-android
+
+      - name: Check the builds and collect the files
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          for d in builds/nimolink-ios builds/nimolink-android; do
+            (cd "$d" && sha256sum -c SHA256SUMS) || fail "$d: the files do not match its SHA256SUMS"
+          done
+          [ -n "$IOS_COMMIT" ] && [ "$IOS_COMMIT" = "$ANDROID_COMMIT" ] ||
+            fail "iOS was built from '$IOS_COMMIT', Android from '$ANDROID_COMMIT'"
+          cmp builds/nimolink-ios/THIRD_PARTY_NOTICES.txt builds/nimolink-android/THIRD_PARTY_NOTICES.txt ||
+            fail "the iOS and Android builds list different third-party software"
+          # The notices' first line names what the library reports as its
+          # version: <version>+<short commit>, with no ".dirty".
+          first=$(head -n 1 builds/nimolink-ios/THIRD_PARTY_NOTICES.txt)
+          built=${first#"NimoLink mobile library "}
+          built=${built%%": "*}
+          short=${built#"$VERSION+"}
+          [[ $built == "$VERSION+"* && $short =~ ^[0-9a-f]{7,40}$ && $IOS_COMMIT == "$short"* ]] ||
+            fail "the library reports '$built', expected $VERSION+<the start of $IOS_COMMIT>"
+          mkdir dist
+          cp builds/nimolink-ios/Nimolink.xcframework.zip dist/
+          cp builds/nimolink-android/nimolink.aar builds/nimolink-android/nimolink-sources.jar dist/
+          cp builds/nimolink-android/THIRD_PARTY_NOTICES.txt dist/
+          (cd dist && sha256sum Nimolink.xcframework.zip nimolink.aar nimolink-sources.jar THIRD_PARTY_NOTICES.txt >SHA256SUMS)
+          cat dist/SHA256SUMS
+          echo "BUILT=$built" >>"$GITHUB_ENV"
+
+      - name: Write the release notes
+        run: |
+          row() { echo "| \`$2\` | $(wc -c <"dist/$2" | tr -d ' ') | \`$1\` |"; }
+          {
+            echo "NimoLink mobile library $VERSION for the iOS and Android apps, built from $IOS_COMMIT."
+            echo "\`Version()\` reports \`$BUILT\`."
+            echo
+            echo "| File | Size (bytes) | SHA-256 |"
+            echo "|---|---:|---|"
+            while read -r sum name; do row "$sum" "$name"; done <dist/SHA256SUMS
+            row "$(sha256sum dist/SHA256SUMS | cut -d ' ' -f 1)" SHA256SUMS
+            echo
+            echo "Check the files with \`shasum -a 256 -c SHA256SUMS\` (or \`sha256sum -c SHA256SUMS\`), or against the table."
+            echo
+            echo "- \`Nimolink.xcframework.zip\`: iOS 15 and later, iPhone and the simulator (Apple silicon and Intel). No bitcode."
+            echo "- \`nimolink.aar\`: Android 7.1 (API 25) and later; arm64-v8a, armeabi-v7a, x86_64, the 64-bit libraries aligned for 16 KB pages. Classes in \`com.nimopc.nimolink\`."
+            echo "- \`nimolink-sources.jar\`: Java sources of the aar's classes, for the IDE."
+            echo "- \`THIRD_PARTY_NOTICES.txt\`: the third-party software linked into the library, with its license texts. The same file is inside the zip and the aar."
+            echo
+            echo "Interface: [nimolink/mobile/API.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$IOS_COMMIT/nimolink/mobile/API.md). Building it yourself: [nimolink/mobile/README.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$IOS_COMMIT/nimolink/mobile/README.md)."
+          } >notes.md
+          cat notes.md
+
+      - name: Keep what a trial would publish
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nimolink-release-trial
+          path: |
+            dist/
+            notes.md
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Publish the Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag "${flags[@]}" \
+            --title "NimoLink mobile library $VERSION" --notes-file notes.md \
+            dist/Nimolink.xcframework.zip dist/nimolink.aar dist/nimolink-sources.jar \
+            dist/THIRD_PARTY_NOTICES.txt dist/SHA256SUMS
+          # What the Release serves is what was checked.
+          gh release download "$TAG" --dir published
+          (cd published && sha256sum -c SHA256SUMS)
+          cmp published/SHA256SUMS dist/SHA256SUMS
